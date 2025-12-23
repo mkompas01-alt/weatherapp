@@ -1,26 +1,28 @@
 package com.example.weatherdemo.ui
 
-import android.content.Context
-import androidx.appcompat.app.AppCompatActivity
 import android.os.Bundle
-import android.view.View
-import android.view.inputmethod.InputMethodManager
+import android.widget.EditText
 import android.widget.Toast
 import androidx.activity.viewModels
-import androidx.lifecycle.Observer
-import com.example.weatherdemo.data.api.RetrofitInstance
-import com.example.weatherdemo.data.models.WeatherResponse
-import com.example.weatherdemo.data.repository.WeatherRepository
+import androidx.appcompat.app.AlertDialog
+import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.lifecycleScope
+import com.example.weatherdemo.data.db.SavedLocation
+import com.example.weatherdemo.data.models.GeocodingResult
 import com.example.weatherdemo.databinding.ActivityMainBinding
 import com.example.weatherdemo.viewmodel.WeatherViewModel
 import com.example.weatherdemo.viewmodel.WeatherViewModelFactory
+import com.google.android.material.tabs.TabLayoutMediator
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
+    private lateinit var pagerAdapter: WeatherPagerAdapter
 
     private val viewModel: WeatherViewModel by viewModels {
-        WeatherViewModelFactory(WeatherRepository(RetrofitInstance.apiService))
+        WeatherViewModelFactory(application)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -30,75 +32,88 @@ class MainActivity : AppCompatActivity() {
 
         initViews()
         setupObservers()
-
-        // Fetch weather for the hardcoded location (Bratislava)
-        viewModel.fetchWeatherData("Bratislava")
     }
 
     private fun initViews() {
-        // Disable search as we are using a hardcoded location for now
-        binding.btnSearch.isEnabled = false
-        binding.tilSearch.isEnabled = false
-    }
+        pagerAdapter = WeatherPagerAdapter(this)
+        binding.viewPager.adapter = pagerAdapter
 
-    private fun setupObservers() {
-        viewModel.weatherData.observe(this, Observer { weatherData ->
-            weatherData?.let {
-                updateWeatherUI(it)
-            }
-        })
+        TabLayoutMediator(binding.tabLayout, binding.viewPager) { _, _ -> }.attach()
 
-        viewModel.isLoading.observe(this, Observer { isLoading ->
-            binding.progressBar.visibility = if (isLoading) View.VISIBLE else View.GONE
-            if(isLoading) {
-                binding.weatherContentGroup.visibility = View.GONE
-                binding.tvError.visibility = View.GONE
-            }
-        })
+        binding.ivSearch.setOnClickListener {
+            showSearchDialog()
+        }
 
-        viewModel.errorMessage.observe(this, Observer { errorMessage ->
-            if (errorMessage.isNotEmpty()) {
-                binding.tvError.text = errorMessage
-                binding.tvError.visibility = View.VISIBLE
-                binding.weatherContentGroup.visibility = View.GONE
-                Toast.makeText(this, errorMessage, Toast.LENGTH_LONG).show()
-            } else {
-                binding.tvError.visibility = View.GONE
-            }
-        })
-    }
-
-    private fun updateWeatherUI(weatherResponse: WeatherResponse) {
-        binding.weatherContentGroup.visibility = View.VISIBLE
-
-        // Update UI with data from Open-Meteo
-        binding.tvLocation.text = "Bratislava" // Location is hardcoded in repository
-        binding.tvTemperature.text = "${weatherResponse.currentWeather.temperature}°C"
-        binding.tvCondition.text = getWeatherCondition(weatherResponse.currentWeather.weatherCode)
-        binding.tvWind.text = "${weatherResponse.currentWeather.windSpeed} km/h"
-    }
-
-    /**
-     * Converts WMO weather code to a readable string with an icon (simplified).
-     */
-    private fun getWeatherCondition(code: Int): String {
-        return when (code) {
-            0 -> "☀️ Clear sky"
-            1, 2, 3 -> "☁️ Mainly clear, partly cloudy, and overcast"
-            45, 48 -> "🌫️ Fog and depositing rime fog"
-            51, 53, 55 -> "🌧️ Drizzle: Light, moderate, and dense intensity"
-            61, 63, 65 -> "🌧️ Rain: Slight, moderate and heavy intensity"
-            80, 81, 82 -> "🌧️ Rain showers: Slight, moderate, and violent"
-            95 -> "⛈️ Thunderstorm: Slight or moderate"
-            else -> "❓ Unknown"
+        binding.ivDelete.setOnClickListener {
+            showDeleteConfirmationDialog()
         }
     }
 
-    private fun hideKeyboard() {
-        val view = this.currentFocus
-        view?.let {
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-            imm.hideSoftInputFromWindow(it.windowToken, 0)
+    private fun setupObservers() {
+        lifecycleScope.launch {
+            viewModel.savedLocations.collect { locations ->
+                pagerAdapter.submitList(locations)
+                if (locations.size > pagerAdapter.itemCount) {
+                    binding.viewPager.setCurrentItem(locations.size - 1, true)
+                }
+            }
+        }
+
+        viewModel.searchResults.observe(this) { results ->
+            if (results.isNotEmpty()) {
+                showLocationSelectionDialog(results)
+            }
+        }
+
+        viewModel.errorMessage.observe(this) { errorMessage ->
+            if (!errorMessage.isNullOrEmpty() && errorMessage == "No results found") {
+                Toast.makeText(this, "No locations found. Try a different query.", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun showSearchDialog() {
+        val editText = EditText(this).apply { hint = "Enter city name" }
+        AlertDialog.Builder(this)
+            .setTitle("Add Location")
+            .setView(editText)
+            .setPositiveButton("Add") { _, _ ->
+                val query = editText.text.toString().trim()
+                if (query.isNotEmpty()) {
+                    viewModel.searchLocation(query)
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showLocationSelectionDialog(locations: List<GeocodingResult>) {
+        val locationNames = locations.map { "${it.name}, ${it.country}" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Select a Location to Add")
+            .setItems(locationNames) { _, which ->
+                viewModel.saveLocation(locations[which])
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showDeleteConfirmationDialog() {
+        lifecycleScope.launch {
+            val locations = viewModel.savedLocations.first()
+            if (locations.isEmpty()) return@launch
+
+            val currentPosition = binding.viewPager.currentItem
+            val locationToDelete = locations[currentPosition]
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Delete Location")
+                .setMessage("Are you sure you want to delete ${locationToDelete.name}?")
+                .setPositiveButton("Delete") { _, _ ->
+                    viewModel.deleteLocation(locationToDelete)
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
         }
     }
 }
